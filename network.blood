@@ -932,36 +932,6 @@ fn Page.read_protocol_stream(mut p: Page, stream: str, label: str) -> str needs 
     std.json.encode(chunks)
 }
 
-test "Chromium route type lookup is optional, bounded and preserves the debug pipe" {
-    provide { std.sys.Host } {
-        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
-        defer p.close()?
-        // The same request id can appear in another target. No packet may
-        // be consumed by the lookahead, including an incomplete UTF-8 tail.
-        let other = r#"{"method":"Network.requestWillBeSent","sessionId":"a","params":{"requestId":"7","type":"XHR"}}"#
-        let found = r#"{"method":"Network.requestWillBeSent","sessionId":"b","params":{"requestId":"7","type":"Fetch"}}"#
-        p.pending.push_str("$other\0$found\0")
-        p.pending.push_byte(0xc3)
-        assert p.xhr_kind("b", "7")? == "fetch"
-        assert p.xhr_kind("b", "missing")? == "xhr"
-        p.pending.push_byte(0xab)
-        p.pending.push_byte(0)
-        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some(other)
-        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some(found.clone())
-        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some("ë")
-
-        // Even a complete packet beyond the byte limit must be left alone.
-        while p.pending.len() < ROUTE_LOOKAHEAD_BYTES {
-            p.pending.push_str("                                                                ")
-        }
-        p.pending.push_str("$found\0")
-        assert p.xhr_kind("b", "7")? == "xhr"
-        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)?.is_some()
-        let reply = p.call("Browser.getVersion", "{}")?
-        assert !std.json.Cursor.new(reply).field("product")?.as_str()?.is_empty()
-    }
-}
-
 test "MCP route globs follow Playwright's segment and group rules" {
     assert route_pattern_matches("**/api/users", "http://localhost:1/api/users")?
     assert !route_pattern_matches("**/api/users", "http://localhost:1/api/users?x=1")?

@@ -105,7 +105,7 @@ fn Page.extension_video(mut p: Page, context: str, video: std.json.Cursor, start
     if p.video.recording.is_empty() { fail BrowserError { message: "No video recording" } }
     let tab = std.mem.take(mut p.video.recording)
     defer p.video.close_context(context)
-    let _ = p.cdp_call(tab, "Page.stopScreencast", "{}")?
+    let _ = p.raw_cdp_call(tab, "Page.stopScreencast", "{}")?
     let file = video.field("video")?.field("key")?.as_str()?
     "### Result\n[Video](video-$file.webm)"
 }

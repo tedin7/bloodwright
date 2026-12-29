@@ -1,0 +1,734 @@
+namespace playwright
+
+struct PharosNetEntry {
+    request_id: str
+    url: str
+    resource_type: str
+    mime_type: str
+    protocol: str
+    status: u64
+    transfer_bytes: u64
+    resource_bytes: u64
+    start_ts: f64
+    response_ts: f64
+    end_ts: f64
+    initiator_url: str
+    initiator_type: str
+    priority: str
+    connection_id: str
+    connection_reused: bool
+    send_start_ms: f64
+    receive_headers_ms: f64
+    dns_start_ms: f64
+    dns_end_ms: f64
+    connect_start_ms: f64
+    connect_end_ms: f64
+    ssl_start_ms: f64
+    ssl_end_ms: f64
+    redirect_source_url: str
+    frame_id: str
+    finished: bool
+    failed: bool
+}
+
+pub fn Page.cdp_call(mut p: Page, method: str, params: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    p.call(method, params)?
+}
+
+pub fn Page.cdp_call_in_session(mut p: Page, session: str, method: str, params: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    p.raw_cdp_call(session, method, params)?
+}
+
+pub fn Page.cdp_send_quiet(mut p: Page, session: str, method: str, params: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    p.send_quietly(session, method, params)?
+}
+
+pub fn Page.close_fast(move p: Page)
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError } {
+    let mut_p = move p
+    mut_p.abort_on_close = true
+    mut_p.close()?
+}
+
+pub fn Page.start_perf_trace(mut p: Page, session: str, include_screenshots: bool)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    let opts = if include_screenshots {
+        r#"{"screenshots":true,"categories":["-*","devtools.timeline","v8.execute","disabled-by-default-devtools.timeline","disabled-by-default-devtools.timeline.frame","toplevel","blink.console","blink.user_timing","latencyInfo","loading","rail","disabled-by-default-lighthouse"]}"#
+    } else {
+        r#"{"categories":["-*","devtools.timeline","v8.execute","disabled-by-default-devtools.timeline","disabled-by-default-devtools.timeline.frame","toplevel","blink.console","blink.user_timing","latencyInfo","loading","rail","disabled-by-default-lighthouse"]}"#
+    }
+    p.begin_performance_trace(session, opts)?
+}
+
+pub fn Page.start_lean_trace(mut p: Page, session: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    let opts = r#"{"categories":["-*","toplevel","blink.user_timing","loading"]}"#
+    p.begin_performance_trace(session, opts)?
+}
+
+pub fn Page.stop_perf_trace(mut p: Page) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    p.end_performance_trace()?
+}
+
+/// Ends an active trace and returns the raw unwrapped JSON string directly using 4 MiB IO.read chunks.
+pub fn Page.stop_perf_trace_raw(mut p: Page) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    let .Some(session) = p.trace_session.clone() else { fail BrowserError { message: "Tracing was not started." } }
+    let home = p.session.clone()
+    defer {
+        p.trace_session = .None
+        p.trace_stream = ""
+        p.session = if p.tabs.contains(home) { home.clone() } else { "" }
+    }
+    if !session.is_empty() && !p.tabs.contains(session) { fail BrowserError { message: "Trace page was closed" } }
+    p.session = session.clone()
+    let _ = p.call("Tracing.end", "{}")?
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while p.trace_stream.is_empty() {
+        if session != p.session { fail BrowserError { message: "Trace page was closed" } }
+        let frame = p.receive(deadline)?
+        p.observe(std.json.Cursor.new(frame))?
+    }
+    let stream = p.trace_stream.clone()
+    let close_params = "{\"handle\":${std.json.encode(stream)}}"
+    let read_params = "{\"handle\":${std.json.encode(stream)},\"size\":4194304}"
+    defer { try { let _ = p.call("IO.close", close_params)? } catch { _ => {} } }
+    let out = std.bytes.Bytes.with_capacity(524288)
+    loop {
+        let reply = p.call("IO.read", read_params)?
+        let data = std.json.Cursor.new(reply)
+        let chunk = data.field("data")?.as_str()?
+        if out.len() + chunk.len() > 67_108_864 {
+            fail BrowserError { message: "Trace exceeds 64 MiB" }
+        }
+        out.push_str(chunk)
+        if data.bool_or("eof", false)? { break }
+    }
+    out.to_str()?
+}
+
+/// Enables exact wire-level Network byte capture, DevTools Log errors, Audits issues, and lean RunTask tracing.
+pub fn Page.start_pharos_capture(mut p: Page, session: str, include_trace: bool)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    p.pharos_capture_session = session.clone()
+    p.pharos_main_frame_id = ""
+    p.pharos_net = Map.new<str, PharosNetEntry>()
+    p.pharos_inflight = Set.new<str>()
+    p.pharos_last_activity_ns = std.sys.Clock.now()
+    p.pharos_third_party_cookies = 0
+    p.pharos_console_errors = []
+    p.pharos_deprecations = []
+    p.pharos_inspector_issues = []
+    p.send_quietly(session, "Network.enable", "{}")?
+    p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
+    p.send_quietly(session, "Log.enable", "{}")?
+    p.send_quietly(session, "Audits.enable", "{}")?
+    if include_trace {
+        // Match Lighthouse gatherer instrumentation (Debugger + Profiler + CSS coverage) for exact TBT parity
+        p.send_quietly(session, "Debugger.enable", r#"{"maxScriptsCacheSize":10000000}"#)?
+        p.send_quietly(session, "Debugger.setSkipAllPauses", r#"{"skip":true}"#)?
+        p.send_quietly(session, "Profiler.enable", "{}")?
+        p.send_quietly(session, "Profiler.startPreciseCoverage", r#"{"callCount":false,"detailed":false}"#)?
+        p.send_quietly(session, "DOM.enable", "{}")?
+        p.send_quietly(session, "CSS.enable", "{}")?
+        p.send_quietly(session, "CSS.startRuleUsageTracking", "{}")?
+        let opts = r#"{"categories":["-*","disabled-by-default-lighthouse","loading","navigation","v8","v8.execute","blink.user_timing","blink.console","devtools.timeline","disabled-by-default-devtools.timeline","disabled-by-default-devtools.timeline.stack","disabled-by-default-devtools.timeline.frame","latencyInfo","disabled-by-default-devtools.target-rundown","disabled-by-default-devtools.v8-source-rundown","disabled-by-default-devtools.v8-source-rundown-sources","blink.webdx_feature_usage"]}"#
+        p.begin_performance_trace(session, opts)?
+    }
+}
+
+/// Event-driven Lighthouse-style Network-2-Quiet wait directly over live CDP Network events.
+/// Never exits prematurely while resources are in-flight; fast-paths static pages in ~150ms.
+pub fn Page.wait_pharos_quiet(mut p: Page, quiet_ms: u64, max_wait_ms: u64)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let t_start = std.sys.Clock.now()
+    let eff_quiet_ms = if quiet_ms > 0 { quiet_ms } else { 1000 }
+    let eff_max_ms = if max_wait_ms > 0 { max_wait_ms } else { 8500 }
+    let max_deadline = t_start + eff_max_ms * 1_000_000
+    // Match Lighthouse pauseAfterLoadMs (1000ms) on multi-resource pages so post-load hydration/banners/fonts settle
+    let min_pause_deadline = if p.pharos_net.len() > 2 { t_start + 1_000_000_000 } else { t_start }
+    let zero_inflight_deadline = t_start + 1_200_000_000
+    let quiet_since: u64 = if p.pharos_inflight.is_empty() || (p.pharos_net.len() <= 2 && p.pharos_inflight.len() <= 2) {
+        t_start
+    } else {
+        0
+    }
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= max_deadline { break }
+
+        // Static pages with <= 2 requests and zero inflight settle quickly without wasting time
+        let target_quiet_ms = if p.pharos_net.len() <= 2 && p.pharos_inflight.is_empty() && eff_quiet_ms > 150 {
+            150
+        } else {
+            eff_quiet_ms
+        }
+        let target_quiet_ns = target_quiet_ms * 1_000_000
+        let max_inflight: u64 = if p.pharos_net.len() > 2 && now < zero_inflight_deadline { 0 } else { 2 }
+
+        let step_deadline: u64 = if p.pharos_inflight.len() <= max_inflight {
+            if quiet_since == 0 {
+                quiet_since = now
+            } else if p.pharos_last_activity_ns > quiet_since {
+                quiet_since = p.pharos_last_activity_ns
+            }
+            let raw_done = quiet_since + target_quiet_ns
+            let done_at = if raw_done > min_pause_deadline { raw_done } else { min_pause_deadline }
+            if now >= done_at { break }
+            if done_at < max_deadline { done_at } else { max_deadline }
+        } else {
+            quiet_since = 0
+            let next_tick = now + 200_000_000
+            if next_tick < max_deadline { next_tick } else { max_deadline }
+        }
+
+        let got_frame: Option<str> = try {
+            .Some(p.receive(step_deadline)?)
+        } catch {
+            _ => .None
+        }
+        if got_frame is .Some(frame) {
+            try { p.observe(std.json.Cursor.new(frame))? } catch { _ => {} }
+        }
+    }
+}
+
+fn pharos_opt_str(c: std.json.Cursor, key: str) -> str {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_str()).ok() ?? ""
+    }
+    ""
+}
+
+fn pharos_opt_f64(c: std.json.Cursor, key: str) -> f64 {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_f64()).ok() ?? 0.0
+    }
+    0.0
+}
+
+fn pharos_opt_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_f64()).ok() ?? fallback
+    }
+    fallback
+}
+
+fn pharos_opt_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_bool()).ok() ?? fallback
+    }
+    fallback
+}
+
+fn pharos_opt_id_str(c: std.json.Cursor, key: str) -> str {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    let .Some(v) = f else { return "" }
+    let k = (try v.kind()).ok()
+    if k == .Some(.Str) {
+        let s = (try v.as_str()).ok() ?? ""
+        if s == "0" { return "" }
+        return s
+    }
+    if k == .Some(.Number) {
+        if (try v.as_u64()).ok() is .Some(n) {
+            if n == 0 { return "" }
+            return "$n"
+        }
+        if (try v.as_i64()).ok() is .Some(n) {
+            if n <= 0 { return "" }
+            return "$n"
+        }
+        if (try v.as_f64()).ok() is .Some(fl) {
+            if fl >= 1.0 {
+                let n = fl.to_u64()
+                return "$n"
+            }
+        }
+    }
+    ""
+}
+
+fn pharos_initiator_type(params: std.json.Cursor) -> str {
+    let .Some(ini) = (try params.opt_field("initiator")).ok() ?? .None else { return "" }
+    pharos_opt_str(ini, "type")
+}
+
+fn pharos_apply_response_fields(resp: std.json.Cursor, event_ts: f64, mut entry: PharosNetEntry) {
+    let status = pharos_opt_u64(resp, "status")
+    let proto = pharos_opt_str(resp, "protocol")
+    let mime = pharos_opt_str(resp, "mimeType")
+    let xfer = pharos_opt_u64(resp, "encodedDataLength")
+    let conn_id = pharos_opt_id_str(resp, "connectionId")
+    let conn_reused = pharos_opt_bool(resp, "connectionReused", false)
+    if status > 0 { entry.status = status }
+    if !proto.is_empty() { entry.protocol = proto }
+    if !mime.is_empty() { entry.mime_type = mime }
+    if xfer > entry.transfer_bytes { entry.transfer_bytes = xfer }
+    if !conn_id.is_empty() { entry.connection_id = conn_id }
+    entry.connection_reused = conn_reused
+
+    let timing_applied = false
+    if ((try resp.opt_field("timing")).ok() ?? .None) is .Some(timing) {
+        if (try timing.kind()).ok() == .Some(.Object) {
+            let req_time = pharos_opt_f64_or(timing, "requestTime", 0.0)
+            let send_start = pharos_opt_f64_or(timing, "sendStart", 0.0)
+            let recv_end = pharos_opt_f64_or(timing, "receiveHeadersEnd", -1.0)
+            let recv_start = pharos_opt_f64_or(timing, "receiveHeadersStart", -1.0)
+            let recv_hdr: f64 = if recv_end >= 0.0 {
+                recv_end
+            } else if recv_start >= 0.0 {
+                recv_start
+            } else {
+                0.0
+            }
+            entry.send_start_ms = if send_start >= 0.0 { send_start } else { 0.0 }
+            entry.receive_headers_ms = recv_hdr
+            entry.dns_start_ms = pharos_opt_f64_or(timing, "dnsStart", -1.0)
+            entry.dns_end_ms = pharos_opt_f64_or(timing, "dnsEnd", -1.0)
+            entry.connect_start_ms = pharos_opt_f64_or(timing, "connectStart", -1.0)
+            entry.connect_end_ms = pharos_opt_f64_or(timing, "connectEnd", -1.0)
+            entry.ssl_start_ms = pharos_opt_f64_or(timing, "sslStart", -1.0)
+            entry.ssl_end_ms = pharos_opt_f64_or(timing, "sslEnd", -1.0)
+            if req_time > 0.0 && recv_hdr > 0.0 {
+                let exact_resp_ts = req_time + recv_hdr / 1000.0
+                if exact_resp_ts >= entry.start_ts {
+                    entry.response_ts = exact_resp_ts
+                    timing_applied = true
+                }
+            }
+        }
+    }
+    if !timing_applied && event_ts > 0.0 {
+        entry.response_ts = event_ts
+    }
+}
+
+fn pharos_opt_u64(c: std.json.Cursor, key: str) -> u64 {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        if (try v.as_u64()).ok() is .Some(n) { return n }
+        if (try v.as_f64()).ok() is .Some(fl) {
+            if fl > 0.0 { return fl.to_u64() }
+        }
+    }
+    0
+}
+
+fn pharos_arr_contains_substr(c: std.json.Cursor, key: str, needle: str) -> bool {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    let .Some(arr) = f else { return false }
+    if (try arr.kind()).ok() != .Some(.Array) { return false }
+    let iter = arr
+    loop {
+        let el_opt = (try iter.next_elem()).ok() ?? .None
+        let .Some(el) = el_opt else { break }
+        if (try el.as_str()).ok() is .Some(s) {
+            if s.contains(needle) { return true }
+        }
+    }
+    false
+}
+
+fn pharos_initiator_url(params: std.json.Cursor) -> str {
+    let .Some(ini) = (try params.opt_field("initiator")).ok() ?? .None else { return "" }
+    let direct = pharos_opt_str(ini, "url")
+    if !direct.is_empty() { return direct }
+    let .Some(stack) = (try ini.opt_field("stack")).ok() ?? .None else { return "" }
+    let .Some(frames) = (try stack.opt_field("callFrames")).ok() ?? .None else { return "" }
+    if (try frames.kind()).ok() != .Some(.Array) { return "" }
+    let iter = frames
+    loop {
+        let el_opt = (try iter.next_elem()).ok() ?? .None
+        let .Some(el) = el_opt else { break }
+        let u = pharos_opt_str(el, "url")
+        if !u.is_empty() { return u }
+    }
+    ""
+}
+
+fn Page.observe_pharos_event(mut p: Page, method: str, msg: std.json.Cursor) needs { std.sys.Clock } {
+    let .Some(params) = (try msg.opt_field("params")).ok() ?? .None else { return }
+
+    if method == "Page.frameNavigated" {
+        if ((try params.opt_field("frame")).ok() ?? .None) is .Some(frame) {
+            let parent_id = pharos_opt_str(frame, "parentId")
+            if parent_id.is_empty() {
+                let fid = pharos_opt_str(frame, "id")
+                if !fid.is_empty() {
+                    p.pharos_main_frame_id = fid
+                }
+            }
+        }
+        return
+    }
+
+    if method == "Network.requestWillBeSent" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if req_id.is_empty() { return }
+        let url = ""
+        let prio = ""
+        if ((try params.opt_field("request")).ok() ?? .None) is .Some(rq) {
+            url = pharos_opt_str(rq, "url")
+            prio = pharos_opt_str(rq, "initialPriority")
+        }
+        if url.is_empty() || url.starts_with("data:") || url.starts_with("blob:") { return }
+        let rtype = pharos_opt_str(params, "type")
+        let frame_id = pharos_opt_str(params, "frameId")
+        if p.pharos_main_frame_id.is_empty() && rtype == "Document" && !frame_id.is_empty() {
+            p.pharos_main_frame_id = frame_id.clone()
+        }
+        let ts = pharos_opt_f64(params, "timestamp")
+        let init_url = pharos_initiator_url(params)
+        let init_type = pharos_initiator_type(params)
+        let redir_source = ""
+        // Preserve HTTP redirect chains (e.g. www.rust-lang.org -> rust-lang.org, example.com -> /en)
+        // as explicit DAG parent hops just like Lighthouse PageDependencyGraph!
+        if ((try params.opt_field("redirectResponse")).ok() ?? .None) is .Some(redir) {
+            let r_url = pharos_opt_str(redir, "url")
+            if !r_url.is_empty() && r_url != url {
+                let prev_start: f64 = ts
+                let prev_init = init_url.clone()
+                let prev_init_type = init_type.clone()
+                let prev_redir_src = ""
+                let prev_frame = frame_id.clone()
+                let prev_prio = prio.clone()
+                if p.pharos_net.lookup(req_id) is .Some(prev) {
+                    prev_start = prev.start_ts
+                    prev_init = prev.initiator_url.clone()
+                    prev_init_type = prev.initiator_type.clone()
+                    prev_redir_src = prev.redirect_source_url.clone()
+                    if !prev.frame_id.is_empty() { prev_frame = prev.frame_id.clone() }
+                    if !prev.priority.is_empty() { prev_prio = prev.priority.clone() }
+                }
+                let hop_key = "${req_id}:redir:${p.pharos_net.len()}"
+                let hop = PharosNetEntry {
+                    request_id: hop_key.clone(),
+                    url: r_url.clone(),
+                    resource_type: rtype.clone(),
+                    mime_type: "",
+                    protocol: "",
+                    status: 0,
+                    transfer_bytes: 0,
+                    resource_bytes: 0,
+                    start_ts: prev_start,
+                    response_ts: ts,
+                    end_ts: ts,
+                    initiator_url: prev_init,
+                    initiator_type: prev_init_type,
+                    priority: prev_prio,
+                    connection_id: "",
+                    connection_reused: false,
+                    send_start_ms: 0.0,
+                    receive_headers_ms: 0.0,
+                    dns_start_ms: -1.0,
+                    dns_end_ms: -1.0,
+                    connect_start_ms: -1.0,
+                    connect_end_ms: -1.0,
+                    ssl_start_ms: -1.0,
+                    ssl_end_ms: -1.0,
+                    redirect_source_url: prev_redir_src,
+                    frame_id: prev_frame,
+                    finished: true,
+                    failed: false
+                }
+                pharos_apply_response_fields(redir, ts, mut hop)
+                p.pharos_net.insert(hop_key, hop)
+                redir_source = r_url.clone()
+                init_url = r_url
+                init_type = "redirect"
+            }
+        }
+        if rtype != "EventSource" && rtype != "WebSocket" {
+            let _ = p.pharos_inflight.insert(req_id.clone())
+            p.pharos_last_activity_ns = std.sys.Clock.now()
+        }
+        p.pharos_net.insert(req_id.clone(), PharosNetEntry {
+            request_id: req_id,
+            url,
+            resource_type: rtype,
+            mime_type: "",
+            protocol: "",
+            status: 0,
+            transfer_bytes: 0,
+            resource_bytes: 0,
+            start_ts: ts,
+            response_ts: ts,
+            end_ts: ts,
+            initiator_url: init_url,
+            initiator_type: init_type,
+            priority: prio,
+            connection_id: "",
+            connection_reused: false,
+            send_start_ms: 0.0,
+            receive_headers_ms: 0.0,
+            dns_start_ms: -1.0,
+            dns_end_ms: -1.0,
+            connect_start_ms: -1.0,
+            connect_end_ms: -1.0,
+            ssl_start_ms: -1.0,
+            ssl_end_ms: -1.0,
+            redirect_source_url: redir_source,
+            frame_id,
+            finished: false,
+            failed: false
+        })
+        return
+    }
+
+    if method == "Network.responseReceived" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if req_id.is_empty() { return }
+        let .Some(resp) = (try params.opt_field("response")).ok() ?? .None else { return }
+        let mime = pharos_opt_str(resp, "mimeType")
+        if mime.contains("event-stream") {
+            let _ = p.pharos_inflight.remove(req_id)
+        }
+        let ts = pharos_opt_f64(params, "timestamp")
+        let rtype = pharos_opt_str(params, "type")
+        let frame_id = pharos_opt_str(params, "frameId")
+        if p.pharos_net.lookup(req_id) is .Some(prev) {
+            let entry = prev.clone()
+            pharos_apply_response_fields(resp, ts, mut entry)
+            if !rtype.is_empty() && entry.resource_type.is_empty() { entry.resource_type = rtype }
+            if !frame_id.is_empty() && entry.frame_id.is_empty() { entry.frame_id = frame_id }
+            p.pharos_net.insert(req_id, entry)
+        }
+        return
+    }
+
+    if method == "Network.dataReceived" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if req_id.is_empty() { return }
+        let data_len = pharos_opt_u64(params, "dataLength")
+        if data_len > 0 {
+            if p.pharos_net.lookup(req_id) is .Some(prev) {
+                let entry = prev.clone()
+                entry.resource_bytes += data_len
+                p.pharos_net.insert(req_id, entry)
+            }
+        }
+        return
+    }
+
+    if method == "Network.resourceChangedPriority" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if req_id.is_empty() { return }
+        let new_prio = pharos_opt_str(params, "newPriority")
+        if !new_prio.is_empty() {
+            if p.pharos_net.lookup(req_id) is .Some(prev) {
+                let entry = prev.clone()
+                entry.priority = new_prio
+                p.pharos_net.insert(req_id, entry)
+            }
+        }
+        return
+    }
+
+    if method == "Network.loadingFinished" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if req_id.is_empty() { return }
+        let _ = p.pharos_inflight.remove(req_id)
+        p.pharos_last_activity_ns = std.sys.Clock.now()
+        let xfer = pharos_opt_u64(params, "encodedDataLength")
+        let ts = pharos_opt_f64(params, "timestamp")
+        if p.pharos_net.lookup(req_id) is .Some(prev) {
+            let entry = prev.clone()
+            if xfer > entry.transfer_bytes { entry.transfer_bytes = xfer }
+            if ts > 0.0 { entry.end_ts = ts }
+            entry.finished = true
+            p.pharos_net.insert(req_id, entry)
+        }
+        return
+    }
+
+    if method == "Network.loadingFailed" {
+        let req_id = pharos_opt_str(params, "requestId")
+        if !req_id.is_empty() {
+            let _ = p.pharos_inflight.remove(req_id)
+            p.pharos_last_activity_ns = std.sys.Clock.now()
+            let ts = pharos_opt_f64(params, "timestamp")
+            if p.pharos_net.lookup(req_id) is .Some(prev) {
+                let entry = prev.clone()
+                entry.failed = true
+                entry.finished = false
+                if ts > 0.0 { entry.end_ts = ts }
+                p.pharos_net.insert(req_id, entry)
+            }
+        }
+        return
+    }
+
+    if method == "Log.entryAdded" {
+        if p.pharos_console_errors.len() >= 50 { return }
+        let .Some(ent) = (try params.opt_field("entry")).ok() ?? .None else { return }
+        let lvl = pharos_opt_str(ent, "level")
+        if lvl == "error" {
+            let txt = pharos_opt_str(ent, "text")
+            let url = pharos_opt_str(ent, "url")
+            let src = pharos_opt_str(ent, "source")
+            if !txt.is_empty() && !url.ends_with("/robots.txt") {
+                p.pharos_console_errors.push("${src}|${url}|${txt}")
+            }
+        }
+        return
+    }
+
+    if method == "Audits.issueAdded" {
+        let .Some(iss) = (try params.opt_field("issue")).ok() ?? .None else { return }
+        let code = pharos_opt_str(iss, "code")
+        if code.is_empty() { return }
+        if code == "DeprecationIssue" {
+            if p.pharos_deprecations.len() < 30 {
+                p.pharos_deprecations.push(code.clone())
+            }
+        } else if code == "CookieIssue" {
+            let is_3p_phaseout = if ((try iss.opt_field("details")).ok() ?? .None) is .Some(det) {
+                if ((try det.opt_field("cookieIssueDetails")).ok() ?? .None) is .Some(cid) {
+                    pharos_arr_contains_substr(cid, "cookieWarningReasons", "ThirdPartyPhaseout") ||
+                    pharos_arr_contains_substr(cid, "cookieExclusionReasons", "ThirdPartyPhaseout")
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if is_3p_phaseout {
+                p.pharos_third_party_cookies += 1
+                if p.pharos_inspector_issues.len() < 30 && !p.pharos_inspector_issues.contains("CookieIssue") {
+                    p.pharos_inspector_issues.push("CookieIssue")
+                }
+            }
+        } else if code == "ContentSecurityPolicyIssue" || code == "MixedContentIssue" ||
+            code == "BlockedByResponseIssue" || code == "SharedArrayBufferIssue" ||
+            code == "CorsIssue" || code == "AttributionReportingIssue" || code == "BounceTrackingIssue" {
+            if p.pharos_inspector_issues.len() < 30 && !p.pharos_inspector_issues.contains(code) {
+                p.pharos_inspector_issues.push(code)
+            }
+        }
+    }
+}
+
+/// Stops Pharos CDP capture and returns compact JSON of exact wire Network metrics, Log errors, Deprecations, and Inspector issues.
+pub fn Page.take_pharos_capture_json(mut p: Page) -> str {
+    p.pharos_capture_session = ""
+    let main_fid = p.pharos_main_frame_id.clone()
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\"mainFrameId\":")
+    out.push_str(std.json.encode(main_fid))
+    out.push_str(",\"requests\":[")
+    let first = true
+    let keys = p.pharos_net.keys()
+    for k in keys {
+        if p.pharos_net.lookup(k) is .Some(e) {
+            if !first { out.push_str(",") }
+            first = false
+            let is_main = main_fid.is_empty() || e.frame_id.is_empty() || e.frame_id == main_fid
+            let is_fin = e.finished && !e.failed
+            out.push_str("{\"requestId\":")
+            out.push_str(std.json.encode(e.request_id))
+            out.push_str(",\"url\":")
+            out.push_str(std.json.encode(e.url))
+            out.push_str(",\"type\":")
+            out.push_str(std.json.encode(e.resource_type))
+            out.push_str(",\"mimeType\":")
+            out.push_str(std.json.encode(e.mime_type))
+            out.push_str(",\"protocol\":")
+            out.push_str(std.json.encode(e.protocol))
+            out.push_str(",\"status\":")
+            out.push_u64(e.status)
+            out.push_str(",\"transferSize\":")
+            out.push_u64(e.transfer_bytes)
+            out.push_str(",\"resourceSize\":")
+            out.push_u64(e.resource_bytes)
+            out.push_str(",\"startTs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.start_ts, 6))
+            out.push_str(",\"responseTs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.response_ts, 6))
+            out.push_str(",\"endTs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.end_ts, 6))
+            out.push_str(",\"initiatorUrl\":")
+            out.push_str(std.json.encode(e.initiator_url))
+            out.push_str(",\"initiatorType\":")
+            out.push_str(std.json.encode(e.initiator_type))
+            out.push_str(",\"priority\":")
+            out.push_str(std.json.encode(e.priority))
+            out.push_str(",\"connectionId\":")
+            out.push_str(std.json.encode(e.connection_id))
+            out.push_str(",\"connectionReused\":")
+            out.push_str(if e.connection_reused { "true" } else { "false" })
+            out.push_str(",\"sendStartMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.send_start_ms, 3))
+            out.push_str(",\"receiveHeadersMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.receive_headers_ms, 3))
+            out.push_str(",\"dnsStartMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.dns_start_ms, 3))
+            out.push_str(",\"dnsEndMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.dns_end_ms, 3))
+            out.push_str(",\"connectStartMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.connect_start_ms, 3))
+            out.push_str(",\"connectEndMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.connect_end_ms, 3))
+            out.push_str(",\"sslStartMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.ssl_start_ms, 3))
+            out.push_str(",\"sslEndMs\":")
+            out.push_str(std.text.fmt_f64_fixed(e.ssl_end_ms, 3))
+            out.push_str(",\"redirectSourceUrl\":")
+            out.push_str(std.json.encode(e.redirect_source_url))
+            out.push_str(",\"frameId\":")
+            out.push_str(std.json.encode(e.frame_id))
+            out.push_str(",\"isMainFrame\":")
+            out.push_str(if is_main { "true" } else { "false" })
+            out.push_str(",\"finished\":")
+            out.push_str(if is_fin { "true" } else { "false" })
+            out.push_str(",\"failed\":")
+            out.push_str(if e.failed { "true" } else { "false" })
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"consoleErrors\":")
+    out.push_str(std.json.encode(p.pharos_console_errors))
+    out.push_str(",\"deprecations\":")
+    out.push_str(std.json.encode(p.pharos_deprecations))
+    out.push_str(",\"inspectorIssues\":")
+    out.push_str(std.json.encode(p.pharos_inspector_issues))
+    out.push_str(",\"thirdPartyCookieIssues\":")
+    out.push_u64(p.pharos_third_party_cookies)
+    out.push_str("}")
+
+    p.pharos_main_frame_id = ""
+    p.pharos_net = Map.new<str, PharosNetEntry>()
+    p.pharos_inflight = Set.new<str>()
+    p.pharos_third_party_cookies = 0
+    p.pharos_console_errors = []
+    p.pharos_deprecations = []
+    p.pharos_inspector_issues = []
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn Page.current_session(p: Page) -> str {
+    p.session.clone()
+}
+
+pub fn Page.set_session(mut p: Page, session: str) {
+    p.session = session.clone()
+}

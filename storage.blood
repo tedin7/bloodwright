@@ -567,7 +567,7 @@ priv fn parse_geolocation(raw: str) -> Option<GeoPoint> fails { std.json.Bad, Br
 // ---------------------------------------------------------------------------
 
 // Sends a Chromium CDP command at browser level (no sessionId) or to an explicit sessionId.
-fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
+fn Page.raw_cdp_call(mut p: Page, session: str, method: str, params: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
@@ -606,7 +606,7 @@ fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
-        let reply = p.cdp_call(session, "Runtime.evaluate", params)?
+        let reply = p.raw_cdp_call(session, "Runtime.evaluate", params)?
         return remote_result(reply)?.field("value")?.as_str()?
     }
     let prev = p.session.clone()
@@ -649,7 +649,7 @@ priv fn Page.get_live_cookies(mut p: Page, context: str) -> Vec<Cookie>
     let reply = if p.engine == "chromium" {
         // An extension sends this command through an approved tab. Chromium
         // rejects browserContextId on a page target.
-        p.cdp_call("", "Storage.getCookies", if p.attachment.extension { "{}" } else { params })?
+        p.raw_cdp_call("", "Storage.getCookies", if p.attachment.extension { "{}" } else { params })?
     } else if p.engine == "firefox" {
         p.send_engine("Browser.getCookies", params)?
     } else {
@@ -672,7 +672,7 @@ priv fn Page.set_engine_cookies(mut p: Page, context: str, cookies: Vec<Cookie>)
     let encoded = encode_engine_set_cookies(cookies, p.engine)
     let params = "{\"browserContextId\":${std.json.encode(context)},\"cookies\":$encoded}"
     if p.engine == "chromium" {
-        let _ = p.cdp_call("", "Storage.setCookies", params)?
+        let _ = p.raw_cdp_call("", "Storage.setCookies", params)?
     } else if p.engine == "firefox" {
         let _ = p.send_engine("Browser.setCookies", params)?
     } else {
@@ -685,7 +685,7 @@ fn Page.clear_all_cookies(mut p: Page, context: str)
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
     if p.engine == "chromium" {
-        let _ = p.cdp_call("", "Storage.clearCookies", params)?
+        let _ = p.raw_cdp_call("", "Storage.clearCookies", params)?
     } else if p.engine == "firefox" {
         let _ = p.send_engine("Browser.clearCookies", params)?
     } else {
@@ -772,7 +772,7 @@ fn Page.apply_storage_overrides(mut p: Page, context: str, session: str)
     if p.storage_overrides.get_cloned(context) is .Some(settings) {
         try {
             for cmd in settings {
-                if p.engine == "chromium" { let _ = p.cdp_call(session, cmd.method, cmd.params)? }
+                if p.engine == "chromium" { let _ = p.raw_cdp_call(session, cmd.method, cmd.params)? }
                 else if !cmd.method.starts_with("Page.") { let _ = p.webkit_proxy_call(session, cmd.method, cmd.params)? }
             }
         } catch {
@@ -817,14 +817,14 @@ priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
         let origin_field = if origin == "*" { "" } else { ",\"origin\":${std.json.encode(origin)}" }
         let params = "{\"browserContextId\":${std.json.encode(context)},\"permissions\":${std.json.encode(mapped)}$origin_field}"
         try {
-            let _ = p.cdp_call("", "Browser.grantPermissions", params)?
+            let _ = p.raw_cdp_call("", "Browser.grantPermissions", params)?
         } catch {
             BrowserError { message } => {
                 // Retry with legacy local-network-access mapping when older Chromium rejects new names.
                 if perms.contains("local-network-access") {
                     let fallback = map_permissions_chromium(perms, true)?
                     let fb_params = "{\"browserContextId\":${std.json.encode(context)},\"permissions\":${std.json.encode(fallback)}$origin_field}"
-                    let _ = p.cdp_call("", "Browser.grantPermissions", fb_params)?
+                    let _ = p.raw_cdp_call("", "Browser.grantPermissions", fb_params)?
                 } else {
                     fail BrowserError { message }
                 }
@@ -852,7 +852,7 @@ fn Page.storage_clear_permissions(mut p: Page, context: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
-        let _ = p.cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${std.json.encode(context)}}")?
+        let _ = p.raw_cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${std.json.encode(context)}}")?
         return
     }
     if p.engine == "firefox" {
@@ -880,7 +880,7 @@ priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
             "{}"
         }
         for session in p.context_sessions(context) {
-            let _ = p.cdp_call(session, "Emulation.setGeolocationOverride", params)?
+            let _ = p.raw_cdp_call(session, "Emulation.setGeolocationOverride", params)?
         }
         p.remember_override(context, StorageOverride { method: "Emulation.setGeolocationOverride", params })
         return
@@ -1123,7 +1123,7 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
     defer { p.creating = "" }
     let target = p.create_target("{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(context)}}")?
     let attached = try {
-        p.cdp_call("", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
+        p.raw_cdp_call("", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
     } catch {
         e => {
             p.close_temp_target_quiet(target)
@@ -1139,18 +1139,18 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
     let temp = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
     p.storage_session = temp.clone()
     p.session = temp.clone()
-    let _ = p.cdp_call(temp, "Page.enable", "{}")?
-    let _ = p.cdp_call(temp, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
-    let _ = p.cdp_call(temp, "Network.enable", "{}")?
-    let _ = p.cdp_call(temp, "Network.setBypassServiceWorker", r#"{"bypass":true}"#)?
-    let _ = p.cdp_call(temp, "Fetch.enable", "{}")?
+    let _ = p.raw_cdp_call(temp, "Page.enable", "{}")?
+    let _ = p.raw_cdp_call(temp, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    let _ = p.raw_cdp_call(temp, "Network.enable", "{}")?
+    let _ = p.raw_cdp_call(temp, "Network.setBypassServiceWorker", r#"{"bypass":true}"#)?
+    let _ = p.raw_cdp_call(temp, "Fetch.enable", "{}")?
     p.goto("$origin/")?
     p.eval_in_session(temp, expression)?
 }
 
 priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.Clock, std.sys.Stdio } {
     try {
-        let _ = p.cdp_call("", "Target.closeTarget", "{\"targetId\":\"$target\"}")?
+        let _ = p.raw_cdp_call("", "Target.closeTarget", "{\"targetId\":\"$target\"}")?
     } catch {
         BrowserError { message } => { std.sys.Stdio.eprintln("storageState cleanup failed: $message") },
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("storageState cleanup I/O failed: $path") },

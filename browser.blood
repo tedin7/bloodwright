@@ -115,6 +115,15 @@ pub struct Page {
     priv pending: std.bytes.Bytes
     priv pending_pos: u64 = 0
     priv profile: std.r#test.TempDir
+    priv pharos_capture_session: str = ""
+    priv pharos_main_frame_id: str = ""
+    priv pharos_net: Map<str, PharosNetEntry>
+    priv pharos_inflight: Set<str>
+    priv pharos_last_activity_ns: u64 = 0
+    priv pharos_third_party_cookies: u64 = 0
+    priv pharos_console_errors: Vec<str> = []
+    priv pharos_deprecations: Vec<str> = []
+    priv pharos_inspector_issues: Vec<str> = []
 }
 
 pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std.sys.Fs }
@@ -146,10 +155,10 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     let cmd = std.sys.command("/bin/sh")
     // A reference launcher may print its failure diagnostic on stdout.
     let wrapper = if std.sys.Env.var("BLOOD_MCP_REFERENCE").is_some() {
-        r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >&2"#
-    } else { r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"# }
+        r#"unset BLOOD_BROWSER_SETUP DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS; exec "$@" 3<&0 4>&1 </dev/null >&2"#
+    } else { r#"unset BLOOD_BROWSER_SETUP DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"# }
     cmd.args = ["-c", wrapper.clone(), "chromium",
-        executable.clone(), "--remote-debugging-pipe", "--headless", "--hide-scrollbars", "--no-first-run",
+        executable.clone(), "--remote-debugging-pipe", "--headless=new", "--hide-scrollbars", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
         "--user-data-dir=${dir.path()}", "--no-startup-window",
         // Match Playwright 1.66.1 where a switch changes page behavior or startup.
@@ -161,7 +170,19 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input",
         "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
-        "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
+        "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
+    if engine == "chromium" && (std.sys.Env.var("PHAROS_NO_SANDBOX") == .Some("1") ||
+        std.sys.Env.var("USER") == .Some("root") || std.sys.Env.var("HOME") == .Some("/root")) {
+        cmd.args.push("--no-sandbox")
+        cmd.args.push("--disable-setuid-sandbox")
+        cmd.args.push("--disable-gpu")
+        cmd.args.push("--disable-vulkan")
+        cmd.args.push("--disable-gpu-compositing")
+        cmd.args.push("--disable-software-rasterizer")
+        cmd.args.push("--mute-audio")
+        cmd.args.push("--disable-sync")
+        cmd.args.push("--disable-translate")
+    }
     let ff_profile = if engine == "firefox" && setup.persistent && !setup.profile.is_empty() { setup.profile.clone() } else { dir.path().clone() }
     if backend == "blood" {
         cmd.args = ["-c", wrapper, "blood", std.sys.Env.var("BLOOD_BROWSER") ?? "blood-browser",
@@ -248,7 +269,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         quiet: Set.new<u64>(), bound: Set.new<str>(),
         worlds: Map.new<str, str>(), isolated: Map.new<str, str>(), openers: Map.new<str, str>(),
         framed_runs: Map.new<str, FramePlace>(),
-        loaded: Set.new<str>(), pending: std.bytes.Bytes.new()
+        loaded: Set.new<str>(), pending: std.bytes.Bytes.new(),
+        pharos_net: Map.new<str, PharosNetEntry>(),
+        pharos_inflight: Set.new<str>()
     }
 }
 
@@ -507,6 +530,9 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return p.relay(owner, msg, true)?
     }
     p.relay(source, msg)?
+    if !p.pharos_capture_session.is_empty() && source == p.pharos_capture_session {
+        p.observe_pharos_event(method, msg)
+    }
     if method == "Fetch.authRequired" { return p.challenge(source, msg.field("params")?)? }
     if method == "Network.requestWillBeSent" && p.routing.contains(source) {
         let data = msg.field("params")?

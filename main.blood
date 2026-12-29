@@ -43,10 +43,10 @@ fn demo() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
-        provide { std.tasks.PoolTasks } { demo()? }
+        demo()?
         0
     } catch {
         BrowserError { message } => {
