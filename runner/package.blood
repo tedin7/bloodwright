@@ -1,6 +1,6 @@
 Package {
     name: "runner"
     version: "0.1.2"
-    toolchain: "0.0.24"
+    toolchain: "0.0.28"
     entry: "runner.main"
 }

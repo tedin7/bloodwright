@@ -2,5 +2,5 @@ Package {
     name: "playwright"
     version: "0.1.2"
     entry: "playwright.main"
-    toolchain: "0.0.24"
+    toolchain: "0.0.28"
 }
